@@ -149,3 +149,171 @@ JOIN accounts a ON c.customer_id = a.customer_id
 GROUP BY c.customer_id, c.full_name, c.occupation
 HAVING COUNT(a.account_id) > 1
 ORDER BY num_accounts DESC;
+
+SELECT c.customer_id, c.full_name, c.credit_score,
+       ROUND(SUM(DISTINCT a.balance), 2) AS total_deposits,
+       ROUND(SUM(l.amount * l.interest_rate / 100), 2) AS estimated_interest,
+       ROUND(
+           SUM(DISTINCT a.balance) + 
+           COALESCE(SUM(l.amount * l.interest_rate / 100), 0)
+       , 2) AS estimated_clv
+FROM customers c
+JOIN accounts a ON c.customer_id = a.customer_id
+LEFT JOIN loans l ON c.customer_id = l.customer_id AND l.status = 'Active'
+WHERE a.status = 'Active'
+GROUP BY c.customer_id, c.full_name, c.credit_score
+ORDER BY estimated_clv DESC;
+
+SELECT c.customer_id, c.full_name, c.city,
+       COUNT(t.transaction_id)         AS total_transactions,
+       SUM(t.amount)                   AS total_amount,
+       RANK() OVER (
+           ORDER BY SUM(t.amount) DESC
+       )                               AS overall_rank,
+       RANK() OVER (
+           PARTITION BY c.city
+           ORDER BY SUM(t.amount) DESC
+       )                               AS rank_within_city
+FROM customers c
+JOIN accounts a ON c.customer_id = a.customer_id
+JOIN transactions t ON a.account_id = t.account_id
+GROUP BY c.customer_id, c.full_name, c.city
+ORDER BY overall_rank;
+
+WITH monthly_credits AS (
+    SELECT
+        a.customer_id,
+        YEAR(t.txn_date)    AS yr,
+        MONTH(t.txn_date)   AS mth,
+        SUM(t.amount)       AS monthly_credit
+    FROM transactions t
+    JOIN accounts a ON t.account_id = a.account_id
+    WHERE t.txn_type = 'Credit'
+    GROUP BY a.customer_id, YEAR(t.txn_date), MONTH(t.txn_date)
+)
+SELECT
+    mc.customer_id,
+    c.full_name,
+    mc.yr,
+    mc.mth,
+    mc.monthly_credit,
+    SUM(mc.monthly_credit) OVER (
+        PARTITION BY mc.customer_id
+        ORDER BY mc.yr, mc.mth
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS running_total_credits
+FROM monthly_credits mc
+JOIN customers c ON mc.customer_id = c.customer_id
+ORDER BY mc.customer_id, mc.yr, mc.mth;
+
+WITH monthly_spend AS (
+    SELECT
+        a.customer_id,
+        YEAR(t.txn_date)    AS yr,
+        MONTH(t.txn_date)   AS mth,
+        SUM(t.amount)       AS monthly_debit
+    FROM transactions t
+    JOIN accounts a ON t.account_id = a.account_id
+    WHERE t.txn_type = 'Debit'
+    GROUP BY a.customer_id, YEAR(t.txn_date), MONTH(t.txn_date)
+),
+spend_with_lag AS (
+    SELECT
+        ms.customer_id,
+        ms.yr,
+        ms.mth,
+        ms.monthly_debit,
+        LAG(ms.monthly_debit) OVER (
+            PARTITION BY ms.customer_id
+            ORDER BY ms.yr, ms.mth
+        ) AS prev_month_debit
+    FROM monthly_spend ms
+)
+SELECT
+    swl.customer_id,
+    c.full_name,
+    swl.yr,
+    swl.mth,
+    swl.monthly_debit,
+    swl.prev_month_debit,
+    ROUND(
+        (swl.monthly_debit - swl.prev_month_debit)
+        / swl.prev_month_debit * 100,
+    2) AS mom_growth_pct
+FROM spend_with_lag swl
+JOIN customers c ON swl.customer_id = c.customer_id
+WHERE swl.prev_month_debit IS NOT NULL
+  AND swl.monthly_debit > swl.prev_month_debit
+ORDER BY mom_growth_pct DESC;
+
+WITH complaint_count AS (
+    SELECT customer_id, COUNT(*) AS num_complaints
+    FROM customer_support
+    GROUP BY customer_id
+),
+account_status AS (
+    SELECT customer_id,
+           SUM(CASE WHEN status = 'Dormant' THEN 1 ELSE 0 END) AS dormant_accounts,
+           COUNT(*) AS total_accounts
+    FROM accounts
+    GROUP BY customer_id
+),
+loan_defaults AS (
+    SELECT customer_id, COUNT(*) AS num_defaults
+    FROM loans
+    WHERE status = 'Defaulted'
+    GROUP BY customer_id
+)
+SELECT
+    c.customer_id,
+    c.full_name,
+    c.credit_score,
+    COALESCE(cc.num_complaints, 0)   AS complaints,
+    COALESCE(ld.num_defaults, 0)     AS loan_defaults,
+    COALESCE(ac.dormant_accounts, 0) AS dormant_accts,
+    (
+        CASE WHEN c.credit_score < 600                      THEN 3 ELSE 0 END +
+        CASE WHEN COALESCE(cc.num_complaints, 0) >= 2       THEN 2 ELSE 0 END +
+        CASE WHEN COALESCE(ld.num_defaults, 0) >= 1         THEN 4 ELSE 0 END +
+        CASE WHEN COALESCE(ac.dormant_accounts, 0) >= 1     THEN 1 ELSE 0 END
+    )                                                        AS churn_risk_score,
+    CASE
+        WHEN (
+            CASE WHEN c.credit_score < 600              THEN 3 ELSE 0 END +
+            CASE WHEN COALESCE(cc.num_complaints,0) >=2 THEN 2 ELSE 0 END +
+            CASE WHEN COALESCE(ld.num_defaults,0) >=1   THEN 4 ELSE 0 END +
+            CASE WHEN COALESCE(ac.dormant_accounts,0)>=1 THEN 1 ELSE 0 END
+        ) >= 5 THEN 'High Risk'
+        WHEN (
+            CASE WHEN c.credit_score < 600              THEN 3 ELSE 0 END +
+            CASE WHEN COALESCE(cc.num_complaints,0) >=2 THEN 2 ELSE 0 END +
+            CASE WHEN COALESCE(ld.num_defaults,0) >=1   THEN 4 ELSE 0 END +
+            CASE WHEN COALESCE(ac.dormant_accounts,0)>=1 THEN 1 ELSE 0 END
+        ) >= 2 THEN 'Medium Risk'
+        ELSE 'Low Risk'
+    END                                                      AS churn_risk_label
+FROM customers c
+LEFT JOIN complaint_count cc ON c.customer_id = cc.customer_id
+LEFT JOIN loan_defaults   ld ON c.customer_id = ld.customer_id
+LEFT JOIN account_status  ac ON c.customer_id = ac.customer_id
+ORDER BY churn_risk_score DESC;
+
+WITH ranked_spenders AS (
+    SELECT
+        c.city,
+        c.full_name,
+        SUM(t.amount)   AS total_spend,
+        DENSE_RANK() OVER (
+            PARTITION BY c.city
+            ORDER BY SUM(t.amount) DESC
+        )               AS city_rank
+    FROM customers c
+    JOIN accounts a     ON c.customer_id = a.customer_id
+    JOIN transactions t ON a.account_id  = t.account_id
+    WHERE t.txn_type = 'Debit'
+    GROUP BY c.city, c.customer_id, c.full_name
+)
+SELECT city, full_name, total_spend, city_rank
+FROM ranked_spenders
+WHERE city_rank <= 3
+ORDER BY city, city_rank;
